@@ -24,3 +24,5 @@ quickassist-*.jpg
 
 # Keep QuickAssist.app in repo for now (comment out to ignore binary)
 # QuickAssist.app/
+*.zip
+*.tar.gz
