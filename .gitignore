@@ -1,0 +1,26 @@
+# Secrets - never commit real API keys / certs
+config.json
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*secret*
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Xcode / Build
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+*.hmap
+*.ipa
+
+# Temp screenshots created by screencapture helper
+quickassist-*.jpg
+
+# Keep QuickAssist.app in repo for now (comment out to ignore binary)
+# QuickAssist.app/
