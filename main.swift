@@ -230,7 +230,7 @@ final class DropEffectView: NSView {
 
 // MARK: - App delegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTextViewDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTextViewDelegate, NSWindowDelegate, NSMenuDelegate {
     struct Attachment {
         let b64: String
         let thumb: NSImage
@@ -276,6 +276,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
     let idleHint = "↩ send · esc hide · ⌘V / drop images"
     var fs: CGFloat = Config.defaultFontSize   // base font size, from config "font_size"
 
+    // MARK: - Free models (OpenRouter)
+    struct FreeModel {
+        let id: String
+        let name: String
+        let isVision: Bool
+    }
+    var freeModels: [FreeModel] = []
+    var freeModelsMenu: NSMenu!
+    var isFetchingFreeModels = false
+    static let freeModelsCacheFile = Config.dir.appendingPathComponent("free_models_cache.json")
+
     // MARK: lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -284,6 +295,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         setupStatusItem()
         setupPanel()
         registerHotKey()
+        // Free models: show cached immediately, then refresh from OpenRouter
+        _ = loadCachedFreeModels()
+        refreshFreeModelsMenu()
+        fetchFreeModels()
         // Without Screen Recording permission macOS silently returns wallpaper-only
         // captures. This triggers the system prompt / adds us to the Settings list.
         if !CGPreflightScreenCaptureAccess() {
@@ -316,7 +331,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             button.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "QuickAssist")
         }
         let menu = NSMenu()
+        menu.delegate = self
         menu.addItem(withTitle: "Ask (⌥ Space)", action: #selector(togglePanelAction), keyEquivalent: "")
+        // Free models submenu (OpenRouter)
+        let fmItem = NSMenuItem(title: "Free Models", action: nil, keyEquivalent: "")
+        freeModelsMenu = NSMenu()
+        fmItem.submenu = freeModelsMenu
+        menu.addItem(fmItem)
+        refreshFreeModelsMenu() // shows Loading… until fetch completes
+        menu.addItem(withTitle: "Prompt Designer…", action: #selector(openPromptDesigner), keyEquivalent: "")
         menu.addItem(withTitle: "Set API Keys…", action: #selector(setAPIKey), keyEquivalent: "")
         menu.addItem(withTitle: "Open Config File", action: #selector(openConfig), keyEquivalent: "")
         menu.addItem(withTitle: "Screen Recording Settings…", action: #selector(openScreenRecordingSettings), keyEquivalent: "")
@@ -366,6 +389,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         NSWorkspace.shared.open(Config.file)
     }
 
+    @objc func openPromptDesigner() {
+        let candidates = [
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/personal-assistance/PromptDesigner/PromptDesigner.app"),
+            URL(fileURLWithPath: "/Applications/PromptDesigner.app"),
+            URL(fileURLWithPath: "/Users/tharsanan/Documents/personal-assistance/PromptDesigner/PromptDesigner.app")
+        ]
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.open(url); return
+        }
+        // Fallback: reveal folder so user can build
+        NSWorkspace.shared.open(URL(fileURLWithPath: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/personal-assistance/PromptDesigner").path))
+    }
+
     @objc func toggleUseGemini() {
         var config = Config.load()
         config.useGemini = geminiCheck.state == .on
@@ -391,6 +427,171 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         task.arguments = ["-c", "sleep 0.5; /usr/bin/open \"\(path)\""]
         try? task.run()
         NSApp.terminate(nil)
+    }
+
+    // MARK: - Free models (OpenRouter)
+
+    func refreshFreeModelsMenu() {
+        guard let menu = freeModelsMenu else { return }
+        menu.removeAllItems()
+        let current = Config.load().providers.first(where: { $0.name == "openrouter" })?.model ?? ""
+        if isFetchingFreeModels && freeModels.isEmpty {
+            let item = NSMenuItem(title: "Loading…", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else if freeModels.isEmpty {
+            let item = NSMenuItem(title: "No models (offline)", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
+        } else {
+            for m in freeModels {
+                let title = m.isVision ? "\(m.name)  ·  👁" : m.name
+                let item = NSMenuItem(title: title, action: #selector(selectFreeModel(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = m.id
+                // Show checkmark for the active model, fallback models as dot
+                let config = Config.load()
+                let openRouter = config.providers.first(where: { $0.name == "openrouter" })
+                if openRouter?.model == m.id {
+                    item.state = .on
+                } else if openRouter?.fallbackModels.contains(m.id) == true {
+                    item.state = .mixed
+                }
+                menu.addItem(item)
+            }
+        }
+        menu.addItem(NSMenuItem.separator())
+        let refresh = NSMenuItem(title: "Refresh list…", action: #selector(refreshFreeModels), keyEquivalent: "")
+        refresh.target = self
+        menu.addItem(refresh)
+        let browse = NSMenuItem(title: "Browse on openrouter.ai…", action: #selector(openOpenRouterModelsPage), keyEquivalent: "")
+        browse.target = self
+        menu.addItem(browse)
+        if !current.isEmpty {
+            let cur = NSMenuItem(title: "Current: \(current)", action: nil, keyEquivalent: "")
+            cur.isEnabled = false
+            menu.addItem(cur)
+        }
+    }
+
+    func fetchFreeModels() {
+        guard !isFetchingFreeModels else { return }
+        isFetchingFreeModels = true
+        refreshFreeModelsMenu()
+        // GET https://openrouter.ai/api/v1/models?max_price=0 — no auth needed, returns pricing.prompt/completion=="0" for free
+        guard let url = URL(string: "https://openrouter.ai/api/v1/models?max_price=0") else {
+            isFetchingFreeModels = false
+            refreshFreeModelsMenu()
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        req.setValue("QuickAssist", forHTTPHeaderField: "X-Title")
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isFetchingFreeModels = false
+                if let error = error {
+                    NSLog("QuickAssist free models fetch error: \(error.localizedDescription)")
+                    self.refreshFreeModelsMenu()
+                    return
+                }
+                guard let data = data,
+                      let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let arr = json["data"] as? [[String: Any]] else {
+                    NSLog("QuickAssist free models: bad response")
+                    self.refreshFreeModelsMenu()
+                    return
+                }
+                var models: [FreeModel] = []
+                for obj in arr {
+                    guard let id = obj["id"] as? String,
+                          let name = obj["name"] as? String,
+                          let pricing = obj["pricing"] as? [String: Any],
+                          let prompt = pricing["prompt"] as? String,
+                          let completion = pricing["completion"] as? String,
+                          prompt == "0", completion == "0" else { continue }
+                    let arch = obj["architecture"] as? [String: Any]
+                    let modalities = arch?["input_modalities"] as? [String] ?? []
+                    let isVision = modalities.contains("image")
+                    models.append(FreeModel(id: id, name: name, isVision: isVision))
+                }
+                // Sort: vision first (screenshots need vision), then alphabetically
+                models.sort { a, b in
+                    if a.isVision != b.isVision { return a.isVision && !b.isVision }
+                    return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+                }
+                if !models.isEmpty {
+                    self.freeModels = models
+                    self.saveCachedFreeModels()
+                    self.refreshFreeModelsMenu()
+                } else {
+                    NSLog("QuickAssist free models: empty after filter")
+                    self.refreshFreeModelsMenu()
+                }
+            }
+        }.resume()
+    }
+
+    func loadCachedFreeModels() -> Bool {
+        guard let data = try? Data(contentsOf: Self.freeModelsCacheFile),
+              let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return false }
+        var cached: [FreeModel] = []
+        for obj in arr {
+            if let id = obj["id"] as? String, let name = obj["name"] as? String {
+                cached.append(FreeModel(id: id, name: name, isVision: obj["isVision"] as? Bool ?? false))
+            }
+        }
+        if !cached.isEmpty {
+            freeModels = cached
+            return true
+        }
+        return false
+    }
+
+    func saveCachedFreeModels() {
+        let arr: [[String: Any]] = freeModels.map { ["id": $0.id, "name": $0.name, "isVision": $0.isVision] }
+        if let data = try? JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted, .sortedKeys]) {
+            try? FileManager.default.createDirectory(at: Config.dir, withIntermediateDirectories: true)
+            try? data.write(to: Self.freeModelsCacheFile, options: .atomic)
+        }
+    }
+
+    @objc func selectFreeModel(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        var config = Config.load()
+        if let idx = config.providers.firstIndex(where: { $0.name == "openrouter" }) {
+            config.providers[idx].model = id
+            Config.save(config)
+            refreshFreeModelsMenu()
+            statusLabel.stringValue = "Model: \(id)"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, self.client == nil else { return }
+                self.statusLabel.stringValue = self.idleHint
+            }
+        }
+    }
+
+    @objc func refreshFreeModels() {
+        fetchFreeModels()
+    }
+
+    @objc func openOpenRouterModelsPage() {
+        NSWorkspace.shared.open(URL(string: "https://openrouter.ai/models?max_price=0")!)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        // Refresh if we have no models or cache is older than 1 hour
+        let stale: Bool = {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: Self.freeModelsCacheFile.path),
+                  let mtime = attrs[.modificationDate] as? Date else { return true }
+            return Date().timeIntervalSince(mtime) > 3600
+        }()
+        if freeModels.isEmpty || stale {
+            fetchFreeModels()
+        } else {
+            refreshFreeModelsMenu()
+        }
     }
 
     // MARK: panel UI
